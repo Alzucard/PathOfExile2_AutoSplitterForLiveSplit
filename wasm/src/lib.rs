@@ -199,29 +199,51 @@ struct Settings {
     _general: Title,
 
     /// Path of Exile 2 Client.txt
+    ///
+    /// The splitter only reads this file; it is never modified.
     #[filter(("Log Files", "*.txt"))]
     client_log: FileSelect,
 
     /// Splits file (for Custom split mode)
+    ///
+    /// Only Custom mode uses this file's segment names as triggers.
     #[filter(("LiveSplit Splits", "*.lss"))]
     splits_file: FileSelect,
 
     /// Split mode
+    ///
+    /// Campaign (100%), Campaign (Any%), Level, or Custom.
     split_mode: SplitMode,
 
     /// Which zone a segment's time is attributed to: the one you left (Exit)
     /// or the one you entered (Entry).
+    ///
+    /// Exit matches the original C# component; Entry is opt-in per splits file.
     split_attribution: SplitAttribution,
 
     /// Enable auto splitting
+    ///
+    /// Master switch for automatic start/split/finish behaviour.
     #[default = true]
     auto_split: bool,
 
     /// Auto start new character runs when entering The Riverbank
+    ///
+    /// Starts the timer on the first Riverbank entry when it is not running.
     #[default = false]
     auto_start: bool,
 
+    /// Remove load times
+    ///
+    /// Pauses Game Time while an area loads. Use Game Time as the comparison.
+    /// Requires `[LOADING SCREEN]` lines (current game versions); it activates
+    /// after the first such line is seen and is ignored on older logs.
+    #[default = false]
+    load_removal: bool,
+
     /// Verbose debug logging (per-tick line batches, level-ups)
+    ///
+    /// Writes extra diagnostics to log.txt; off by default.
     #[default = false]
     debug_log: bool,
 }
@@ -363,6 +385,8 @@ enum Event<'a> {
     Area(&'a str),
     /// `... Got Instance Details` - instance handshake (load start).
     InstanceDetails,
+    /// `... [LOADING SCREEN] (Area) Duration = N seconds` - load end.
+    LoadingScreen,
     /// `... <player> is now level N`
     Level(u32),
     Nothing,
@@ -378,6 +402,11 @@ fn parse_line(line: &str) -> Event<'_> {
 
     if line.contains("Got Instance Details") {
         return Event::InstanceDetails;
+    }
+
+    // Current clients emit this after the area line when a load finishes.
+    if line.contains("[LOADING SCREEN]") {
+        return Event::LoadingScreen;
     }
 
     if let Some(level) = extract_level(line) {
@@ -423,12 +452,16 @@ fn extract_level(line: &str) -> Option<u32> {
 struct RunState {
     encountered_areas: HashSet<String>,
     levels_reached: HashSet<u32>,
+    /// A load-time pause is active and must be resumed (or cleared) before
+    /// starting another load / run boundary.
+    load_pending: bool,
 }
 
 impl RunState {
     fn clear(&mut self) {
         self.encountered_areas.clear();
         self.levels_reached.clear();
+        self.load_pending = false;
     }
 }
 
@@ -594,6 +627,7 @@ fn on_timer_tick(
             asr::print_message(&format!(
                 "[dbg] run state cleared ({current_timer_state:?} after {prev:?})"
             ));
+            resume_pending_load(state);
             state.clear();
         }
         // Attempt-scoped locals reset on the run boundary only (log-path and
@@ -610,6 +644,7 @@ fn on_timer_tick(
             // Level-triggered: the player can leave to character select (no
             // area event) and press start before any reset - the stale finish
             // area must not be marked encountered in the next run.
+            resume_pending_load(state);
             *last_area = None;
             *start_split_done = false;
         }
@@ -662,21 +697,27 @@ async fn main() {
     // on every reconfiguration and run boundary - see on_timer_tick.
     let mut last_area: Option<&'static Area> = None;
     let mut start_split_done = false;
+    // Whether this log has emitted a `[LOADING SCREEN]` line. Load removal is
+    // only safe once the matching end event is known to exist.
+    let mut load_lines_seen = false;
 
     loop {
         settings.update();
 
         // React to the log path changing at runtime.
         if tail.sync_path(settings.client_log.path.as_str()) {
+            resume_pending_load(&mut state);
             state.clear();
             last_area = None;
             start_split_done = false;
+            load_lines_seen = false;
         }
         // In Custom mode, keep the trigger set in sync with the splits file.
         // Other modes never read it, so skip the per-tick stat entirely.
         if settings.split_mode == SplitMode::Custom
             && triggers.update(settings.splits_file.path.as_str())
         {
+            resume_pending_load(&mut state);
             state.clear();
             last_area = None;
             start_split_done = false;
@@ -708,7 +749,9 @@ async fn main() {
             // handle_line hands back the area it saw; the loop tracks where
             // the player is even when no split fired (start area, guarded
             // re-entry). Unknown IDs and non-area events keep the old value.
-            if let Some(area) = handle_line(line, &settings, &triggers, &mut state) {
+            if let Some(area) =
+                handle_line(line, &settings, &triggers, &mut state, &mut load_lines_seen)
+            {
                 last_area = Some(area);
             }
         }
@@ -732,28 +775,64 @@ fn in_active_set(area: &Area, mode: SplitMode, triggers: &SplitsTriggers) -> boo
     }
 }
 
+/// Resumes the Game Time pause started for a load, if one is active.
+fn resume_pending_load(state: &mut RunState) {
+    if state.load_pending {
+        timer::resume_game_time();
+        state.load_pending = false;
+    }
+}
+
+/// Pauses Game Time for the load following a newly generated area. Only after
+/// a `[LOADING SCREEN]` line has been observed: older logs do not emit them, and
+/// pausing without a matching end would freeze Game Time.
+fn pause_load_if_needed(settings: &Settings, state: &mut RunState, load_lines_seen: bool) {
+    if !settings.load_removal || !load_lines_seen || state.load_pending {
+        return;
+    }
+    if timer::state() == TimerState::Running {
+        timer::pause_game_time();
+        state.load_pending = true;
+    }
+}
+
 /// Processes one log line. Returns the known area the line placed the player
 /// in (every known-area path, including the start branch) so the caller can
-/// track `last_area`; `None` for auto-split-off, unknown IDs and non-area
-/// events.
+/// track `last_area`; `None` for unknown IDs and non-area events. Load-time
+/// removal is independent of auto splitting so it also works with manual
+/// timer control.
 fn handle_line(
     line: &str,
     settings: &Settings,
     triggers: &SplitsTriggers,
     state: &mut RunState,
+    load_lines_seen: &mut bool,
 ) -> Option<&'static Area> {
-    if !settings.auto_split {
+    if !settings.auto_split && !settings.load_removal {
         return None;
     }
 
     match parse_line(line) {
         Event::Area(area_id) => {
+            // Fallback for a previous load that never produced a loading-line
+            // (older logs or a dropped line): never start a new load paused.
+            resume_pending_load(state);
+
             // Unknown IDs are ignored (with a debug trace so mismatches are
-            // visible in log.txt instead of being silent).
+            // visible in log.txt instead of being silent), but still close the
+            // load pause.
             let Some(area) = AREAS.iter().find(|a| a.id == area_id) else {
                 asr::print_message(&format!("[dbg] unknown area id: {area_id} ({line})"));
+                pause_load_if_needed(settings, state, *load_lines_seen);
                 return None;
             };
+
+            if !settings.auto_split {
+                // Load removal still works with manual splitting; do not touch
+                // the split state / encountered set.
+                pause_load_if_needed(settings, state, *load_lines_seen);
+                return None;
+            }
 
             // The start area never consumes a segment, regardless of how the
             // run was started (auto start or manual hotkey): the run begins
@@ -765,6 +844,7 @@ fn handle_line(
                     asr::print_message("[dbg] start (The Riverbank)");
                 }
                 state.encountered_areas.insert(area_id.to_string());
+                pause_load_if_needed(settings, state, *load_lines_seen);
                 return Some(area);
             }
 
@@ -798,9 +878,21 @@ fn handle_line(
             }
 
             state.encountered_areas.insert(area_id.to_string());
+            pause_load_if_needed(settings, state, *load_lines_seen);
             Some(area)
         }
+        Event::LoadingScreen => {
+            // Seeing one proves this log carries load timings; after that the
+            // area-line pause has a matching end. Resume any pending pause even
+            // if the setting was toggled off in the meantime.
+            *load_lines_seen = true;
+            resume_pending_load(state);
+            None
+        }
         Event::Level(level) => {
+            if !settings.auto_split {
+                return None;
+            }
             if settings.debug_log {
                 asr::print_message(&format!("[dbg] level {level}"));
             }
@@ -840,6 +932,8 @@ mod test_harness {
     pub enum Call {
         Start,
         Split,
+        PauseGameTime,
+        ResumeGameTime,
     }
 
     thread_local! {
@@ -890,6 +984,16 @@ mod test_harness {
         if TIMER_STATE.with(Cell::get) == 1 {
             record(Call::Split);
         }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn timer_pause_game_time() {
+        record(Call::PauseGameTime);
+    }
+
+    #[no_mangle]
+    pub extern "C" fn timer_resume_game_time() {
+        record(Call::ResumeGameTime);
     }
 
     #[no_mangle]
@@ -1073,10 +1177,12 @@ mod tests {
             split_attribution: SplitAttribution::Exit,
             auto_split: true,
             auto_start: false,
+            load_removal: false,
             debug_log: false,
         };
         let triggers = SplitsTriggers::new();
         let mut state = RunState::default();
+        let mut load_lines_seen = false;
         set_timer_state(TimerState::Running);
 
         handle_line(
@@ -1084,6 +1190,7 @@ mod tests {
             &settings,
             &triggers,
             &mut state,
+            &mut load_lines_seen,
         );
         assert_eq!(take_calls(), vec![Call::Split]);
     }
@@ -1144,6 +1251,7 @@ mod tests {
     // ---- extract_area_id / extract_level / parse_line ---------------------
 
     const AREA_LINE: &str = "2026/08/25 15:49:58 8976354 2caa2332 [DEBUG Client 332] Generating level 12 area \"G1_13_2\" with seed 3742364270";
+    const LOADING_LINE: &str = "2026/11/27 14:04:41 5113658 4cba6a95 [INFO Client 336] [LOADING SCREEN] (Clearfell Encampment) Duration = 2.06823 seconds";
     const LEVEL_LINE: &str =
         "2026/08/25 16:38:16 11979831 3ef231e0 [INFO Client 332] : CHaospracs (Warrior) is now level 10";
     const INSTANCE_LINE: &str =
@@ -1172,6 +1280,7 @@ mod tests {
     fn parse_line_classifies() {
         assert_eq!(parse_line(AREA_LINE), Event::Area("G1_13_2"));
         assert_eq!(parse_line(INSTANCE_LINE), Event::InstanceDetails);
+        assert_eq!(parse_line(LOADING_LINE), Event::LoadingScreen);
         assert_eq!(parse_line("chat: hi"), Event::Nothing);
     }
 
@@ -1213,6 +1322,7 @@ mod tests {
             split_attribution: SplitAttribution::Exit,
             auto_split: true,
             auto_start: false,
+            load_removal: false,
             debug_log: false,
         }
     }
@@ -1244,6 +1354,7 @@ mod tests {
         prev: TimerState,
         last_area: Option<&'static Area>,
         start_split_done: bool,
+        load_lines_seen: bool,
     }
 
     impl Scenario {
@@ -1257,12 +1368,17 @@ mod tests {
                 prev: TimerState::Running,
                 last_area: None,
                 start_split_done: false,
+                load_lines_seen: false,
             }
         }
         fn line(&mut self, line: &str) -> Vec<Call> {
-            if let Some(area) =
-                handle_line(line, &self.settings, &self.triggers, &mut self.state)
-            {
+            if let Some(area) = handle_line(
+                line,
+                &self.settings,
+                &self.triggers,
+                &mut self.state,
+                &mut self.load_lines_seen,
+            ) {
                 self.last_area = Some(area);
             }
             test_harness::take_calls()
@@ -1416,6 +1532,8 @@ mod tests {
                 out.push_str(match call {
                     Call::Start => "start\n",
                     Call::Split => "split\n",
+                    Call::PauseGameTime => "pause_game_time\n",
+                    Call::ResumeGameTime => "resume_game_time\n",
                 });
             }
         }
@@ -1730,6 +1848,70 @@ mod tests {
         assert!(events.iter().any(|e| e == "option:split_attribution:Exit"));
         assert!(events.iter().any(|e| e == "option:split_attribution:Entry"));
         assert!(events.iter().any(|e| e == "choice:split_mode:Full")); // untouched
+        assert!(events.iter().any(|e| e == "bool:load_removal"));
+        assert!(events.iter().any(|e| e == "tooltip:load_removal"));
+    }
+
+    // ---- Load-time removal ------------------------------------------------
+
+    #[test]
+    fn load_removal_pauses_and_resumes() {
+        let mut s = settings_full();
+        s.load_removal = true;
+        let mut sc = Scenario::new(s);
+        sc.load_lines_seen = true;
+        assert_eq!(sc.area("G1_town"), vec![Call::Split, Call::PauseGameTime]);
+        assert_eq!(sc.line(LOADING_LINE), vec![Call::ResumeGameTime]);
+    }
+
+    #[test]
+    fn load_removal_waits_for_a_loading_line() {
+        let mut s = settings_full();
+        s.load_removal = true;
+        let mut sc = Scenario::new(s);
+        // First load cannot be removed until we know this log has end lines.
+        assert_eq!(sc.area("G1_town"), vec![Call::Split]);
+        assert!(sc.line(LOADING_LINE).is_empty());
+        // From the next load on, pause/resume is paired.
+        assert_eq!(sc.area("G1_2"), vec![Call::Split, Call::PauseGameTime]);
+        assert_eq!(sc.line(LOADING_LINE), vec![Call::ResumeGameTime]);
+    }
+
+    #[test]
+    fn load_removal_falls_back_when_loading_line_is_missing() {
+        let mut s = settings_full();
+        s.load_removal = true;
+        let mut sc = Scenario::new(s);
+        sc.load_lines_seen = true;
+        assert_eq!(sc.area("G1_town"), vec![Call::Split, Call::PauseGameTime]);
+        // No loading line: resume at the next area instead of staying paused.
+        assert_eq!(
+            sc.area("G1_2"),
+            vec![Call::ResumeGameTime, Call::Split, Call::PauseGameTime]
+        );
+        assert_eq!(sc.line(LOADING_LINE), vec![Call::ResumeGameTime]);
+    }
+
+    #[test]
+    fn load_removal_works_with_manual_splitting() {
+        let mut s = settings_full();
+        s.auto_split = false;
+        s.load_removal = true;
+        let mut sc = Scenario::new(s);
+        sc.load_lines_seen = true;
+        assert_eq!(sc.area("G1_town"), vec![Call::PauseGameTime]);
+        assert_eq!(sc.line(LOADING_LINE), vec![Call::ResumeGameTime]);
+    }
+
+    #[test]
+    fn load_removal_resumes_on_reset() {
+        let mut s = settings_full();
+        s.load_removal = true;
+        let mut sc = Scenario::new(s);
+        sc.load_lines_seen = true;
+        assert_eq!(sc.area("G1_town"), vec![Call::Split, Call::PauseGameTime]);
+        sc.script(TimerState::NotRunning);
+        assert_eq!(sc.tick(), vec![Call::ResumeGameTime]);
     }
 
     // ---- T4b: the quarry ---------------------------------------------------
