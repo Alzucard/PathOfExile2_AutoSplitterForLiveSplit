@@ -241,7 +241,7 @@ struct Settings {
     #[default = false]
     load_removal: bool,
 
-    /// Verbose debug logging (per-tick line batches, level-ups)
+    /// Verbose debug logging (per-tick batches, timer/load state, level-ups)
     ///
     /// Writes extra diagnostics to log.txt; off by default.
     #[default = false]
@@ -619,6 +619,9 @@ fn on_timer_tick(
     let current_timer_state = timer::state();
     if current_timer_state != TimerState::Unknown {
         let prev = *prev_timer_state;
+        if settings.debug_log && prev != current_timer_state {
+            asr::print_message(&format!("[dbg] timer {prev:?} -> {current_timer_state:?}"));
+        }
         let fresh_start = current_timer_state == TimerState::Running
             && (prev == TimerState::NotRunning || prev == TimerState::Ended);
         let fresh_reset = current_timer_state == TimerState::NotRunning
@@ -627,7 +630,7 @@ fn on_timer_tick(
             asr::print_message(&format!(
                 "[dbg] run state cleared ({current_timer_state:?} after {prev:?})"
             ));
-            resume_pending_load(state);
+            resume_pending_load(settings, state);
             state.clear();
         }
         // Attempt-scoped locals reset on the run boundary only (log-path and
@@ -644,7 +647,7 @@ fn on_timer_tick(
             // Level-triggered: the player can leave to character select (no
             // area event) and press start before any reset - the stale finish
             // area must not be marked encountered in the next run.
-            resume_pending_load(state);
+            resume_pending_load(settings, state);
             *last_area = None;
             *start_split_done = false;
         }
@@ -669,7 +672,10 @@ fn on_timer_tick(
             let active = (*last_area).filter(|a| in_active_set(a, settings.split_mode, triggers));
             if (*last_area).is_none() || active.is_some() {
                 timer::split(); // fires even when last_area is None (char-select start)
-                asr::print_message("[dbg] split: run start (Entry)");
+                asr::print_message(&format!(
+                    "[dbg] split: run start (Entry) (timer {:?})",
+                    timer::state()
+                ));
                 if let Some(area) = active {
                     // Re-guard the standing zone: fresh_start's state.clear()
                     // just wiped the guard its entry had inserted.
@@ -706,7 +712,7 @@ async fn main() {
 
         // React to the log path changing at runtime.
         if tail.sync_path(settings.client_log.path.as_str()) {
-            resume_pending_load(&mut state);
+            resume_pending_load(&settings, &mut state);
             state.clear();
             last_area = None;
             start_split_done = false;
@@ -717,7 +723,7 @@ async fn main() {
         if settings.split_mode == SplitMode::Custom
             && triggers.update(settings.splits_file.path.as_str())
         {
-            resume_pending_load(&mut state);
+            resume_pending_load(&settings, &mut state);
             state.clear();
             last_area = None;
             start_split_done = false;
@@ -776,10 +782,13 @@ fn in_active_set(area: &Area, mode: SplitMode, triggers: &SplitsTriggers) -> boo
 }
 
 /// Resumes the Game Time pause started for a load, if one is active.
-fn resume_pending_load(state: &mut RunState) {
+fn resume_pending_load(settings: &Settings, state: &mut RunState) {
     if state.load_pending {
         timer::resume_game_time();
         state.load_pending = false;
+        if settings.debug_log {
+            asr::print_message("[dbg] load resume (game time)");
+        }
     }
 }
 
@@ -793,6 +802,9 @@ fn pause_load_if_needed(settings: &Settings, state: &mut RunState, load_lines_se
     if timer::state() == TimerState::Running {
         timer::pause_game_time();
         state.load_pending = true;
+        if settings.debug_log {
+            asr::print_message("[dbg] load pause (game time)");
+        }
     }
 }
 
@@ -816,7 +828,7 @@ fn handle_line(
         Event::Area(area_id) => {
             // Fallback for a previous load that never produced a loading-line
             // (older logs or a dropped line): never start a new load paused.
-            resume_pending_load(state);
+            resume_pending_load(settings, state);
 
             // Unknown IDs are ignored (with a debug trace so mismatches are
             // visible in log.txt instead of being silent), but still close the
@@ -854,7 +866,11 @@ fn handle_line(
 
             if in_active_set && !state.encountered_areas.contains(area_id) {
                 timer::split();
-                asr::print_message(&format!("[dbg] split: {}", area.name));
+                asr::print_message(&format!(
+                    "[dbg] split: {} (timer {:?})",
+                    area.name,
+                    timer::state()
+                ));
             }
 
             // The finish line ends the run: Ziggurat Refuge for the campaign
@@ -872,7 +888,10 @@ fn handle_line(
                     // the normal split above already ends the run at this load.
                     if settings.split_attribution == SplitAttribution::Exit {
                         timer::split();
-                        asr::print_message("[dbg] split (finish line)");
+                        asr::print_message(&format!(
+                            "[dbg] split (finish line) (timer {:?})",
+                            timer::state()
+                        ));
                     }
                 }
             }
@@ -885,8 +904,11 @@ fn handle_line(
             // Seeing one proves this log carries load timings; after that the
             // area-line pause has a matching end. Resume any pending pause even
             // if the setting was toggled off in the meantime.
+            if !*load_lines_seen && settings.debug_log {
+                asr::print_message("[dbg] loading-screen lines detected; load removal active");
+            }
             *load_lines_seen = true;
-            resume_pending_load(state);
+            resume_pending_load(settings, state);
             None
         }
         Event::Level(level) => {

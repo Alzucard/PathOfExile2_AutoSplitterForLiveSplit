@@ -82,7 +82,7 @@ Right-click → **Edit Auto Splitter Settings**:
 | Enable auto splitting | master switch for start/split behaviour |
 | Auto start new character runs | start automatically when entering The Riverbank |
 | Remove load times | pause Game Time during area loads; use **Game Time** as your comparison (current logs) |
-| Verbose debug logging | per-tick trace lines in `log.txt` (off = quiet; meaningful events always log) |
+| Verbose debug logging | timer/load state and per-tick trace lines in `log.txt` (off = quiet; meaningful events always log) |
 
 Pick the split mode that matches your splits file:
 
