@@ -81,7 +81,8 @@ Right-click → **Edit Auto Splitter Settings**:
 | Split attribution | `Exit` (default, original) or `Entry` - which zone each segment's time is attributed to |
 | Enable auto splitting | master switch for start/split behaviour |
 | Auto start new character runs | start automatically when entering The Riverbank |
-| Verbose debug logging | per-tick trace lines in `log.txt` (off = quiet; meaningful events always log) |
+| Remove load times | pause Game Time during area loads; use **Game Time** as your comparison (current logs) |
+| Verbose debug logging | timer/load state and per-tick trace lines in `log.txt` (off = quiet; meaningful events always log) |
 
 Pick the split mode that matches your splits file:
 
@@ -147,6 +148,12 @@ Worth knowing:
   previous row *and* the finish row get stamped at the same instant — seeing
   the last two segments with identical times is expected. Under Entry only
   the first of the two fires (see above).
+- If **Remove load times** is enabled, Game Time is paused when an area begins
+  loading and resumed when the client reports the loading screen's end. Select
+  **Game Time** as your comparison (Compare Against → Game Time) to see the
+  difference. This activates after the first `[LOADING SCREEN]` line is seen;
+  older logs that lack that line are left untouched. Manual splitting still
+  works with load removal on.
 - The Riverbank (run start) never consumes a segment, whether you use auto
   start or start manually.
 
